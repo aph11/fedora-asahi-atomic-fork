@@ -1,10 +1,9 @@
-name: "Build Fedora Asahi Remix Atomic Desktops Bootable Container"
+name: "Build Fedora Asahi Remix Atomic Desktops Bootable Container images"
 
 env:
   REGISTRY: "ghcr.io"
   IMAGE_PREFIX: "${{ github.repository_owner }}/fedora-asahi-remix"
 
-# Only used for scheduled or manually triggered builds for all branches
 on:
   push:
     branches:
@@ -18,8 +17,6 @@ permissions:
   contents: read
   packages: write
 
-# Prevent multiple workflow runs from racing to ensure that pushes are made
-# sequentially for the main branch. Also cancel in progress workflow runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -60,6 +57,53 @@ jobs:
           dnf copr enable -y @asahi/fedora-remix-branding
           dnf install -y asahi-repos
 
+      # Workaround: on the f45 branch, some group_asahi-*.repo files still
+      # point at file:///usr/share/pki/rpm-gpg/... for keys that
+      # asahi-repos no longer ships (mesa is the first to fail). We
+      # download each missing key from its COPR URL before composing.
+      - name: "Fix missing Asahi COPR GPG keys"
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for repo in /etc/yum.repos.d/group_asahi-*.repo; do
+            [ -f "$repo" ] || continue
+            echo "==> $repo"
+            while IFS= read -r line; do
+              [[ "$line" =~ ^gpgkey=file://(.+)$ ]] || continue
+              path="${BASH_REMATCH[1]}"
+              if [ -f "$path" ]; then
+                echo "    OK: $path"
+                continue
+              fi
+              name="$(basename "$path" | sed 's/^RPM-GPG-KEY-group_asahi-//')"
+              if [ "$name" = "$(basename "$path")" ]; then
+                echo "::error::Cannot infer COPR name from $path"
+                missing=1
+                continue
+              fi
+              url="https://download.copr.fedorainfracloud.org/results/@asahi/${name}/pubkey.gpg"
+              echo "    MISSING: $path"
+              echo "    Downloading: $url"
+              mkdir -p "$(dirname "$path")"
+              if ! curl -fsSL -o "$path" "$url"; then
+                echo "::error::Failed to download $url"
+                missing=1
+                continue
+              fi
+              if ! head -1 "$path" | grep -q "BEGIN PGP PUBLIC KEY BLOCK"; then
+                echo "::error::Downloaded file is not a valid PGP key: $path"
+                cat "$path" || true
+                missing=1
+              fi
+            done < "$repo"
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Some Asahi GPG keys could not be fixed"
+            exit 1
+          fi
+          echo "All Asahi GPG keys are present."
+
       - name: "Install latest rpm-ostree package from testing repos"
         run: |
           dnf upgrade -y --enablerepo=updates-testing --refresh rpm-ostree
@@ -70,33 +114,54 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
 
+      - name: "Locate OCI archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find . -name "${VARIANT}-asahi-remix.ociarchive" -type f | head -n1 || true)"
+          if [ -z "${archive}" ]; then
+            echo "::error::No ${VARIANT}-asahi-remix.ociarchive found"
+            find . -maxdepth 3 -name '*.ociarchive' -o -name '*.tar' 2>/dev/null | head -20 || true
+            exit 1
+          fi
+          echo "Found archive: ${archive} ($(du -h "${archive}" | cut -f1))"
+          echo "ARCHIVE_PATH=${archive}" >> "$GITHUB_ENV"
+        env:
+          VARIANT: ${{ matrix.variant }}
+
       - name: "Log in to GHCR"
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | podman login ${REGISTRY} \
             --username "${{ github.actor }}" --password-stdin
 
-      - name: "Tag and push image to GHCR"
+      - name: "Push image to GHCR"
+        shell: bash
         run: |
+          set -euo pipefail
           DEST="${REGISTRY}/${IMAGE_PREFIX}-${VARIANT}"
           DATE_TAG="$(date -u +%Y%m%d)"
-          SRC=""
-          # Le nom produit par `just compose-image` peut varier (avec ou sans
-          # tag de version). On essaie les variantes les plus probables.
-          for candidate in "localhost/${VARIANT}-asahi-remix:${VERSION}" "localhost/${VARIANT}-asahi-remix"; do
-            if podman image exists "$candidate"; then
-              SRC="$candidate"
-              break
-            fi
-          done
-          if [ -z "$SRC" ]; then
-            echo "::error::Could not find locally built image for ${VARIANT}"
-            podman images
-            exit 1
-          fi
-          podman tag "$SRC" "${DEST}:${VERSION}"
-          podman tag "$SRC" "${DEST}:${VERSION}.${DATE_TAG}"
-          podman push "${DEST}:${VERSION}"
-          podman push "${DEST}:${VERSION}.${DATE_TAG}"
+          echo "Pushing ${ARCHIVE_PATH} -> ${DEST}:${VERSION}"
+          skopeo copy \
+            --dest-creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+            "oci-archive:${ARCHIVE_PATH}" \
+            "docker://${DEST}:${VERSION}"
+          echo "Pushing tag ${DEST}:${VERSION}.${DATE_TAG} (manifest only)"
+          skopeo copy --all \
+            --creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+            "docker://${DEST}:${VERSION}" \
+            "docker://${DEST}:${VERSION}.${DATE_TAG}"
         env:
           VARIANT: ${{ matrix.variant }}
           VERSION: ${{ matrix.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+
+      - name: "Inspect pushed image"
+        run: |
+          skopeo inspect --creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+            "docker://${REGISTRY}/${IMAGE_PREFIX}-${VARIANT}:${VERSION}" | head -40
+        env:
+          VARIANT: ${{ matrix.variant }}
+          VERSION: ${{ matrix.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
