@@ -57,39 +57,36 @@ jobs:
           dnf copr enable -y @asahi/fedora-remix-branding
           dnf install -y asahi-repos
 
-      # Workaround: on the f45 branch, some group_asahi-*.repo files
-      # still point at file:///usr/share/pki/rpm-gpg/... for keys that
-      # asahi-repos no longer ships (mesa is the first to fail). We
-      # rewrite every file:// gpgkey path to its HTTPS COPR URL so
-      # rpm-ostree compose image can fetch the key over the network.
-      - name: "Fix Asahi COPR GPG key paths (file:// -> https://)"
+      # Workaround: asahi-repos-1-30.fc45 is missing the mesa GPG key,
+      # so rpm-ostree compose image fails with:
+      #   Failed to download gpg key ... file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-group_asahi-mesa
+      # We simply download every missing key to the path the .repo files
+      # expect. The .repo files themselves are left untouched.
+      - name: "Download missing Asahi COPR GPG keys"
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== Before ==="
-          grep -H 'gpgkey=' /etc/yum.repos.d/group_asahi-*.repo || true
-
-          sed -i -E \
-            's#file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-group_asahi-([^[:space:]]+)#https://download.copr.fedorainfracloud.org/results/@asahi/\1/pubkey.gpg#g' \
-            /etc/yum.repos.d/group_asahi-*.repo
-
-          echo "=== After ==="
-          grep -H 'gpgkey=' /etc/yum.repos.d/group_asahi-*.repo || true
-
-          if grep -R 'gpgkey=file://' /etc/yum.repos.d/group_asahi-*.repo; then
-            echo "::error::Some file:// gpgkey paths remain after rewrite"
-            exit 1
-          fi
-
-      # Optional: the mesa COPR is being retired for F44+. Uncomment if
-      # the HTTPS rewrite above is not enough (e.g. the repo is empty
-      # for aarch64/f45 and rpm-ostree refuses to fetch its metadata).
-      # - name: "Disable obsolete Asahi mesa repo (F44+)"
-      #   run: |
-      #     for repo in /etc/yum.repos.d/group_asahi-mesa.repo; do
-      #       [ -f "$repo" ] || continue
-      #       sudo sed -i 's/^enabled=.*/enabled=0/' "$repo"
-      #     done
+          mkdir -p /usr/share/pki/rpm-gpg
+          for repo in mesa kernel u-boot steam fedora-remix-branding fedora-remix-scripts; do
+            key="/usr/share/pki/rpm-gpg/RPM-GPG-KEY-group_asahi-${repo}"
+            if [ -f "$key" ]; then
+              echo "OK: $key"
+              continue
+            fi
+            url="https://download.copr.fedorainfracloud.org/results/@asahi/${repo}/pubkey.gpg"
+            echo "Downloading $url -> $key"
+            if ! curl -fsSL -o "$key" "$url"; then
+              echo "::error::Failed to download $url"
+              exit 1
+            fi
+            if ! head -1 "$key" | grep -q "BEGIN PGP PUBLIC KEY BLOCK"; then
+              echo "::error::Downloaded file is not a valid PGP key: $key"
+              head -5 "$key" || true
+              exit 1
+            fi
+          done
+          echo "=== Final state ==="
+          ls -la /usr/share/pki/rpm-gpg/RPM-GPG-KEY-group_asahi-* || true
 
       - name: "Install latest rpm-ostree package from testing repos"
         run: |
