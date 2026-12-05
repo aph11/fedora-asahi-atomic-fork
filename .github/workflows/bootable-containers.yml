@@ -1,4 +1,4 @@
-name: "Build Fedora Asahi Remix Atomic Desktops Bootable Container images"
+name: "Build Fedora Asahi Remix Atomic Desktops Bootable Container"
 
 env:
   REGISTRY: "ghcr.io"
