@@ -57,42 +57,6 @@ jobs:
           dnf copr enable -y @asahi/fedora-remix-branding
           dnf install -y asahi-repos
 
-      # asahi-repos 1-30 drops the mesa repo on F45+ (spec:
-      # "%if 0%{?fedora} < 45" gates group_asahi-mesa.repo and its key;
-      # changelog: "Drop mesa repo for F45 and later"). The f45 branch of
-      # the images repo still references it somewhere in the checkout,
-      # so rpm-ostree compose image tries to fetch a GPG key that
-      # asahi-repos no longer installs. Disable the mesa repo wherever
-      # it lives.
-      - name: "Disable Asahi mesa repo (dropped for F45+)"
-        shell: bash
-        run: |
-          set -euo pipefail
-          found=0
-
-          echo "=== Disabling group_asahi-mesa*.repo in checkout ==="
-          while IFS= read -r f; do
-            [ -n "$f" ] || continue
-            sed -i 's/^enabled=.*/enabled=0/' "$f"
-            echo "Disabled $f"
-            found=1
-          done < <(find . -name 'group_asahi-mesa*.repo' -type f 2>/dev/null)
-
-          echo "=== Disabling group_asahi-mesa*.repo in system repo dirs ==="
-          for dir in /etc/yum.repos.d /usr/share/dnf5/repos.d; do
-            [ -d "$dir" ] || continue
-            while IFS= read -r f; do
-              [ -n "$f" ] || continue
-              sed -i 's/^enabled=.*/enabled=0/' "$f"
-              echo "Disabled $f"
-              found=1
-            done < <(find "$dir" -maxdepth 1 -name 'group_asahi-mesa*.repo' -type f 2>/dev/null)
-          done
-
-          if [ "$found" -eq 0 ]; then
-            echo "::warning::No group_asahi-mesa repo file found to disable"
-          fi
-
       - name: "Install latest rpm-ostree package from testing repos"
         run: |
           dnf upgrade -y --enablerepo=updates-testing --refresh rpm-ostree
